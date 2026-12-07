@@ -1,0 +1,7 @@
+numpy>=2.0
+scipy>=1.13
+sounddevice>=0.5
+soundfile>=0.12
+soxr>=0.5
+pillow>=10.0
+imageio-ffmpeg>=0.5

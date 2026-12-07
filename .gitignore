@@ -1,0 +1,30 @@
+# Mirrors the shared copy (MusicCancelerLive-share): code, icons, jingles,
+# calibration data and setup files only.
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Music files (kept locally, not shared)
+FlacFiles/
+SwapOuts/*
+!SwapOuts/1_Now Playing Overlay.html
+
+# data/: only the calibration files are shared
+data/*
+!data/crowd_loop_whistlestop.npy
+!data/fir.npy
+!data/jingle_delays.json
+!data/tuning/
+
+# Dev-only files
+VideoTests/
+CLAUDE.md
+plan.txt
+additions.txt
+*.code-workspace
+.claude/
+
+# Personal publishing helper
+tools/sync_share.bat

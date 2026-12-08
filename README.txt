@@ -1,8 +1,9 @@
-Music Canceller for Mario Kart World (Switch 2) - shared copy
-============================================================
+Music Canceller for Mario Kart World
 
-Removes the game's music from the capture-card audio in real time and keeps the
-sound effects, so you can play your own music over the game.
+This app removed the game's music from your capture card's audio in real time, but keeps the sound efffect and little jingles. This allows you to either play your own music over the game, or you can use the app to swap out specific track music.
+
+I can confirm this works for devices that run on Windows 11.
+I can't confirm for any other operating systems
 
 Setup (once)
   Double-click Setup.bat. If Python isn't installed it installs Python 3.12 for
@@ -27,12 +28,7 @@ Notes
   - FlacFiles/FreeRoam holds free-roam music (searched less often than race music, so
     it's removed ~2-5 s after it starts). If you don't use free roam, untick
     "Free roam music" on the dashboard: start-up is quicker and it uses less memory.
-  - data/fir.npy and data/tuning hold the calibrated / learned settings. They keep
-    adapting while you play.
   - Swap songs: put your own replacement songs in SwapOuts/ and set them up in
     "Swap songs > Configure...".
     The sped-up final-lap versions are made once at start-up (a few seconds each)
     and then cached; Setup.bat installs the ffmpeg they need.
-  - Streaming overlay (optional): Browser Source http://localhost:8765/ shows the
-    swap song now playing.
-  - CLAUDE.md has the full technical notes (measurements, design decisions).

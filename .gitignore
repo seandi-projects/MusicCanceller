@@ -6,11 +6,6 @@
 __pycache__/
 *.pyc
 
-# Music files (kept locally, not shared)
-FlacFiles/
-SwapOuts/*
-!SwapOuts/1_Now Playing Overlay.html
-
 # data/: only the calibration files are shared
 data/*
 !data/crowd_loop_whistlestop.npy

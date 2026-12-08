@@ -1,0 +1,3 @@
+Paste Track Music in this folder, names should line up with this format:
+
+{ Crown City } please put intro in brackets

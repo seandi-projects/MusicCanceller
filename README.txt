@@ -5,6 +5,9 @@ This app removed the game's music from your capture card's audio in real time, b
 I can confirm this works for devices that run on Windows 11.
 I can't confirm for any other operating systems
 
+THE CANCELLER WILL NOT WORK UNLESS YOU HAVE HIGH DEF MUSIC FILES INSTALLED.
+Refer to notes on instuctions for getting this set up
+
 Setup (once)
   Double-click Setup.bat. If Python isn't installed it installs Python 3.12 for
   you (with winget, built into Windows 10/11), then the packages. It ends with
@@ -25,6 +28,9 @@ Notes
   - FlacFiles/Tracks holds the reference songs; data/cache holds their analysis,
     so start-up takes a few seconds. If you add or change FLACs they get analyzed
     once (about 1 s each), then cached.
+  - You need to install .flac files, (.flac don't lose any quality, mp3 files are lossy and don't
+    cancel the music consitently)
+  - Join the discord for help on getting the music files set up.
   - FlacFiles/FreeRoam holds free-roam music (searched less often than race music, so
     it's removed ~2-5 s after it starts). If you don't use free roam, untick
     "Free roam music" on the dashboard: start-up is quicker and it uses less memory.

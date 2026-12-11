@@ -55,6 +55,7 @@ TRACKS = [
 ]
 MENU_GROUP = "Title Theme"      # menu music: counts as free roam (Custom Free Roam Music), not on the map
 SMALLER_ICON = {"Rainbow Road": 0.5}      # its icon file is drawn twice as big as the others
+HOVER_GROW = 1.15                          # a track icon grows this much under the mouse
 HOVER_HELP = "Click a track to choose its music."
 # map / menu status dots: swap music set, game music removed (no swap), no game music file yet
 STATUS_COLOR = {"swap": "#2bb24c", "silence": "#9a9a9a", "off": "#d93b3b", "none": "#d93b3b"}
@@ -105,20 +106,25 @@ class CustomMusicWindow:
         self.canvas.grid(row=0, column=0, columnspan=3)
         self.canvas.create_image(0, 0, image=self.bg, anchor="nw")
         self.images, self.boxes, self.items = [], {}, []
+        self.looks = {}                              # canvas icon -> [(normal), (grown)]
         for group, shown, icon, x, y in TRACKS:
             im = Image.open(os.path.join(ICON_DIR, f"MKWorld_Icon_{icon}.webp")).convert("RGBA")
             bb = im.getchannel("A").point(lambda a: 255 if a > 128 else 0).getbbox()
             s = ICON_SCALE * MAP_SCALE * SMALLER_ICON.get(group, 1.0)
-            ph = ImageTk.PhotoImage(im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.LANCZOS))
-            self.images.append(ph)
             cx, cy = x * MAP_SCALE, y * MAP_SCALE
-            ox, oy = (bb[0] + bb[2]) / 2 * s, (bb[1] + bb[3]) / 2 * s
-            self.canvas.create_image(cx - ox, cy - oy, image=ph, anchor="nw")
+            looks = []                               # (image, top-left) at normal size and grown
+            for k in (s, s * HOVER_GROW):
+                ph = ImageTk.PhotoImage(im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))),
+                                                  Image.LANCZOS))
+                self.images.append(ph)
+                looks.append((ph, (cx - (bb[0] + bb[2]) / 2 * k, cy - (bb[1] + bb[3]) / 2 * k)))
+            icon_id = self.canvas.create_image(*looks[0][1], image=looks[0][0], anchor="nw")
+            self.looks[icon_id] = looks
+            # the hit box stays the normal size (so a grown icon doesn't flicker at its edge)
             box = (cx - (bb[2] - bb[0]) / 2 * s - 2, cy - (bb[3] - bb[1]) / 2 * s - 2,
                    cx + (bb[2] - bb[0]) / 2 * s + 2, cy + (bb[3] - bb[1]) / 2 * s + 2)
-            hl = self.canvas.create_rectangle(*box, outline="#ffd400", width=2, state="hidden")
             self.boxes[group] = (box, None)
-            self.items.append((group, shown, box, hl, (cx, cy)))
+            self.items.append((group, shown, box, icon_id, (cx, cy)))
         # hover / click by hit-testing the mouse position ourselves: per-item <Enter>/<Leave>
         # bindings fed back on themselves (showing the highlight or changing the cursor fired
         # them again) and flooded the window with ~10,000 events a second -> "Not Responding"
@@ -306,17 +312,26 @@ class CustomMusicWindow:
         if item is self.cur:
             return                                   # only act when the hovered track changes
         if self.cur is not None:
-            self.canvas.itemconfigure(self.cur[3], state="hidden")
+            self._grow(self.cur[3], False)
         self.cur = item
         if item is None:
             self.canvas.configure(cursor="")
             self.hover.set(HOVER_HELP)
             return
-        group, shown, _, hl, _ = item
-        self.canvas.itemconfigure(hl, state="normal")
+        group, shown, _, icon_id, _ = item
+        self._grow(icon_id, True)
         self.canvas.configure(cursor="hand2")
         opts = self.choices(group, shown)
         self.hover.set(" / ".join(n for _, n in opts) + f"   ({STATUS_TEXT[self.icon_status(group)]})")
+
+    def _grow(self, icon_id, big):
+        """Show a track icon at its hover size (on top of its neighbours) or back to normal."""
+        ph, (x, y) = self.looks[icon_id][1 if big else 0]
+        self.canvas.itemconfigure(icon_id, image=ph)
+        self.canvas.coords(icon_id, x, y)
+        if big:
+            self.canvas.tag_raise(icon_id)
+            self.canvas.tag_raise("mark")            # status dots stay visible
 
     def choices(self, group, shown):
         """The tracks behind one map icon: the course, its intro music, then any SNES track sharing

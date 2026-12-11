@@ -6,11 +6,11 @@ Final lap jingles: the course's final-lap song starts from its beginning a fixed
 the jingle starts. Detecting the jingle from its first DETECT_LEN seconds leaves time to line
 the song up, so cancelling can begin ~0.3 s into the song instead of after a full search.
 
-Jingles/Final Lap Jingle.wav              - the normal one (all courses without their own)
-Jingles/<Course> (Final Lap Jingle).*     - a course's own final lap jingle (e.g. Rainbow Road)
-Jingles/New Lap Jingle.wav                - lap change: courses with per-lap songs switch song
-Jingles/<Course> (New Lap Jingle).*       - a course's own new lap jingle, if it has one
-Jingles/Countdown 3-2-1-Go.wav            - race start: "3","2","1" beeps (identical) + "GO"
+game-jingles/Final Lap Jingle.wav              - the normal one (all courses without their own)
+game-jingles/<Course> (Final Lap Jingle).*     - a course's own final lap jingle (e.g. Rainbow Road)
+game-jingles/New Lap Jingle.wav                - lap change: courses with per-lap songs switch song
+game-jingles/<Course> (New Lap Jingle).*       - a course's own new lap jingle, if it has one
+game-jingles/Countdown 3-2-1-Go.wav            - race start: "3","2","1" beeps (identical) + "GO"
 
 Delays (jingle -> song position 0) are learned per jingle and course: the first time a song
 lined up by a jingle is confirmed, the measured delay is saved in data/jingle_delays.json and
@@ -29,9 +29,10 @@ import soxr
 from scipy import fft
 from scipy.signal import lfilter
 
+from .folders import GAME_JINGLES
 from .refs import SR
 
-JINGLE_DIR = "Jingles"
+JINGLE_DIR = GAME_JINGLES
 GENERIC_FILE = "Final Lap Jingle.wav"
 NEW_LAP_FILE = "New Lap Jingle.wav"
 COUNTDOWN_FILE = "Countdown 3-2-1-Go.wav"
@@ -184,6 +185,27 @@ class JingleDelays:
         if jingle in self.data:                  # learned before delays were kept per course
             return self.data[jingle]["delay"]
         return KNOWN_DELAYS.get(jingle)
+
+    def items(self):
+        """[(jingle, course, delay s, measurements)] of everything learned (Tools -> Jingle timings)."""
+        out = []
+        for k, d in sorted(self.data.items()):
+            jingle, _, course = k.partition(" | ")
+            out.append((jingle, course, float(d["delay"]), int(d.get("n", 0))))
+        return out
+
+    def forget(self, jingle, course):
+        """Drop a learned delay (the jingle's measured default, or a wider search, is used again)."""
+        self.data.pop(self._key(jingle, course) if course else jingle, None)
+        self._save()
+
+    def _save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "w") as f:
+                json.dump(self.data, f, indent=1)
+        except OSError:
+            pass
 
     def learn(self, jingle, course, delay):
         """Fold in one measurement (running mean); returns the updated delay."""

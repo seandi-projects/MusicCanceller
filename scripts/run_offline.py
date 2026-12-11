@@ -2,7 +2,7 @@
 
 usage: python scripts/run_offline.py data/star_hq.wav [--calibrate] [--swap [--no-align]]
   --calibrate   first pass fits the FIR from this recording and saves data/fir.npy
-  --swap        also mix in swap-out songs from SwapOuts/ (writes <name>_swap.wav)
+  --swap        also mix in swap-out songs from custom-music/ (writes <name>_swap.wav)
 Writes data/out/<name>_auto.wav.
 """
 import argparse
@@ -56,7 +56,7 @@ def main():
     ap.add_argument("rec")
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--swap", action="store_true")
-    ap.add_argument("--swaps-dir", default="SwapOuts")
+    ap.add_argument("--swaps-dir", default="custom-music")
     ap.add_argument("--no-align", action="store_true")
     ap.add_argument("--tune-dir", default=None,
                     help="enable per-song fine-tuning, reading/writing its data in this folder")

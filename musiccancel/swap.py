@@ -1,6 +1,6 @@
 """Swap-outs: replacement songs (e.g. parodies) played in place of a cancelled cue.
 
-A file in SwapOuts/ belongs to the cue whose name its file name contains
+A file in custom-music/ belongs to the cue whose name its file name contains
 ("Mario Bros. Circuit (Final Lap) - parody.mp3" -> cue "Mario Bros. Circuit (Final Lap)";
 the longest matching cue name wins). Optionally the swap is aligned to the original
 by chroma (harmony) cross-correlation, so it follows the game's position in the song.
@@ -17,6 +17,7 @@ import soundfile as sf
 import soxr
 from scipy.signal import correlate
 
+from .folders import CUSTOM_MUSIC
 from .refs import FRAC_TAPS, SR, cache_stem, file_key, load_cue
 
 AUDIO_EXT = (".flac", ".wav", ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".webm")
@@ -206,7 +207,7 @@ class Swap:
                                self.track.read(p + m * rate - c.period + self.offset, n - m, rate)))
 
 
-def load_swaps(cues, folder="SwapOuts", do_align=True, log=print):
+def load_swaps(cues, folder=CUSTOM_MUSIC, do_align=True, log=print):
     swaps = {}
     names = sorted(cues, key=lambda c: -len(_norm(c.name)))     # longest name first
     for path in sorted(glob.glob(os.path.join(folder, "*"))):

@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 
+from .folders import CUSTOM_MUSIC
 from .refs import file_key, group_of, is_cached
 from .swap import AUDIO_EXT, Swap, _norm, ffmpeg_exe
 
@@ -37,18 +38,20 @@ def final_tempo(group):
     """Default final-lap tempo change (%) for a course."""
     return TRACK_FINAL_TEMPO.get(group, FINAL_TEMPO)
 # per the user: these swap-outs are parodies that follow the original song; everything else in
-# SwapOuts/ is entirely different music (plays through on its own)
+# custom-music/ is entirely different music (plays through on its own)
+# menu music counts as free roam now (Custom Free Roam Music shuffles it): no per-track swap
+NO_SWAP_GROUPS = {"Title Theme"}
 PARODIES = {"Crown City", "Airship Fortress", "Sky-High Sundae", "Boo Cinema"}
 
 DEFAULTS = {"version": 2, "input": "WARRKY", "output": "SteelSeries Sonar - Gaming", "silencer": True,
-            "swap_on": False, "swap_volume": 156, "intros_on": True,
+            "swap_on": False, "swap_volume": 156, "output_volume": 100, "intros_on": True,
             "freeroam_on": True, "tracks": {}}
 
 
 def track_layout(cues):
     """{course: {"songs": [regular song names], "finals": [(final-lap song, its base song)]}}.
     The final-lap song is "<song> (Final Lap)", else the highest "(Lap N)" (Rainbow Road).
-    A course's intro ("<course> (Intro)", FlacFiles/Intros) gets its own entry with its own settings
+    A course's intro ("<course> (Intro)", game-music/intros) gets its own entry with its own settings
     (the engine still treats it as part of the course)."""
     groups = {}
     for c in cues:
@@ -73,8 +76,8 @@ def new_track(group):
             "final_sync": group in PARODIES, "final_pitch": FINAL_PITCH, "final_tempo": final_tempo(group)}
 
 
-def default_config(cues, swaps_dir="SwapOuts"):
-    """First run: start from the files already in SwapOuts/ (matched by song name)."""
+def default_config(cues, swaps_dir=CUSTOM_MUSIC):
+    """First run: start from the files already in custom-music/ (matched by song name)."""
     cfg = copy.deepcopy(DEFAULTS)
     layout = track_layout(cues)
     final_of = {f: g for g, lay in layout.items() for f, _ in lay["finals"]}
@@ -219,7 +222,7 @@ def plan_all(items, cfg):
     cues = [type("C", (), {"name": n, "group": group_of(n), "path": p})() for _, p, n in items]
     layout, paths = track_layout(cues), {c.name: c.path for c in cues}
     return [(g, job, job_cost(job, paths[job[0]])) for g, t in cfg.get("tracks", {}).items()
-            for job in track_jobs(g, layout, t)]
+            if g not in NO_SWAP_GROUPS for job in track_jobs(g, layout, t)]
 
 
 def build_track(group, cues_by_name, layout, t, log=print, progress=None):
@@ -253,6 +256,8 @@ def build_all(cues, cfg, log=print, progress=None):
     by_name = {c.name: c for c in cues}
     swaps = {}
     for group, t in cfg.get("tracks", {}).items():
+        if group in NO_SWAP_GROUPS:
+            continue
         swaps.update(build_track(group, by_name, layout, t, log,
                                  None if progress is None else (lambda job, g=group: progress(g, job))))
     return swaps

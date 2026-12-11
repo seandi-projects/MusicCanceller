@@ -17,6 +17,11 @@ BLOCK = 480                 # 10 ms
 TARGET_FILL = 3 * BLOCK     # output buffer level we steer towards (~30 ms)
 IN_LATENCY = 0.04           # s of capture buffering: room for the callback to run late while
                             # streaming ("low" = ~10 ms; Windows drops what doesn't fit)
+MAX_BEHIND = 0.5            # s: if more audio than this is waiting (to be processed or played), jump
+                            # to the newest instead of staying that far behind. After a stall the
+                            # worker catches up in a burst that sat in the output buffer, which only
+                            # drains 1 sample per block (0.5 s would take ~4 min)
+JUMP_FADE = 240             # samples (5 ms) crossfade when the output buffer jumps ahead
 
 
 def raise_priority(log=print):
@@ -68,7 +73,8 @@ class OutFifo:
     """Output buffer that absorbs the clock difference between input and output devices
     by stretching/squeezing a block by one sample when the fill level drifts."""
 
-    def __init__(self, size=SR):
+    def __init__(self, size=SR, target=TARGET_FILL):
+        self.target = target         # output buffer level steered towards (Advanced setting)
         self.buf = np.zeros((size, 2), dtype=np.float32)
         self.r = self.w = 0
         self.lock = threading.Lock()
@@ -78,6 +84,23 @@ class OutFifo:
 
     def level(self):
         return self.w - self.r
+
+    def jump(self, keep=None):
+        """Too far behind: skip the oldest waiting audio so only `keep` samples are left,
+        crossfading from where playback was into where it continues. Returns samples skipped."""
+        keep = self.target if keep is None else keep
+        with self.lock:
+            skip = self.level() - keep
+            if skip <= 0:
+                return 0
+            size = len(self.buf)
+            n = min(JUMP_FADE, keep)
+            ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
+            old = self.buf[(self.r + np.arange(n)) % size]
+            new_idx = (self.r + skip + np.arange(n)) % size
+            self.buf[new_idx] = old * (1 - ramp) + self.buf[new_idx] * ramp
+            self.r += skip
+            return skip
 
     def write(self, x):
         with self.lock:
@@ -92,10 +115,10 @@ class OutFifo:
         with self.lock:
             lvl = self.level()
             if not self.started:
-                if lvl < TARGET_FILL:
+                if lvl < self.target:
                     return np.zeros((n, 2), dtype=np.float32)
                 self.started = True
-            m = n + (1 if lvl > TARGET_FILL + BLOCK // 2 else -1 if lvl < TARGET_FILL - BLOCK // 2 else 0)
+            m = n + (1 if lvl > self.target + BLOCK // 2 else -1 if lvl < self.target - BLOCK // 2 else 0)
             if lvl < m:
                 self.underruns += 1
                 self.started = False
@@ -150,21 +173,29 @@ class LiveSession:
         self.fill = fill
         self.log = log
         self.bypass = False
+        self.volume = 1.0            # output volume (UI slider); also applies in bypass
         self.recorder = None         # Recorder while debugging-recording
         self.running = False
         self.errors = 0
         self._streams = []
         self._thread = None
+        # Advanced settings (UI Config -> Advanced; take effect when the audio (re)starts)
+        self.max_behind = MAX_BEHIND
+        self.target_fill = TARGET_FILL
+        self.in_latency = IN_LATENCY
+        self._tone = None            # test tone still to play: (samples, position)
         self.fifo = OutFifo()
         self.gaps = GapDetector(BLOCK)
         self.overflows = 0
+        self.catchups = 0            # times we jumped ahead after falling > max_behind behind
         self.dev_in = self.dev_out = None
 
     def start(self, dev_in, dev_out):
         self.stop()
-        self.fifo = OutFifo()
+        self.fifo = OutFifo(target=self.target_fill)
         self.gaps = GapDetector(BLOCK)
         self.overflows = 0
+        self.catchups = 0
         q_in = queue.Queue()
 
         def in_cb(indata, frames, t, status):
@@ -173,7 +204,17 @@ class LiveSession:
             q_in.put((indata.copy(), time.perf_counter()))
 
         def out_cb(outdata, frames, t, status):
-            outdata[:] = self.fifo.read(frames)
+            x = self.fifo.read(frames)
+            vol = self.volume
+            x = x if vol == 1.0 else x * vol
+            tone = self._tone
+            if tone is not None:                     # Tools -> Test output
+                t, p = tone
+                k = min(frames, len(t) - p)
+                x = x.copy()
+                x[:k] += t[p:p + k]
+                self._tone = (t, p + k) if p + k < len(t) else None
+            outdata[:] = x
 
         self.running = True
 
@@ -181,32 +222,17 @@ class LiveSession:
             pro_audio_thread()
             while self.running:
                 try:
-                    d, t_arrived = q_in.get(timeout=0.5)
+                    item = q_in.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                try:
-                    out = self.eng.process(d)
-                except Exception:                      # noqa: BLE001 - never go silent mid-race
-                    self.errors += 1
-                    if self.errors <= 3:
-                        self.log("ERROR in the audio engine (passing the game audio through):\n"
-                                 + traceback.format_exc())
-                    out = d
-                self.fifo.write(d if self.bypass else out)
-                rec = self.recorder
-                if rec is not None:
-                    rec.put(d, out)
-                # capture audio Windows threw away (callback ran too late): keep the timeline in step
-                lost, ago = self.gaps.feed(len(d), t_arrived)
-                if lost and self.fill:
-                    self.eng.skip(lost, ago)
+                self._step(item, q_in)
 
         self._thread = threading.Thread(target=worker, daemon=True)
         self._thread.start()
         wasapi = sd.WasapiSettings(auto_convert=True)
         try:
             s_in = sd.InputStream(device=dev_in, samplerate=SR, channels=2, dtype="float32",
-                                  blocksize=BLOCK, latency=IN_LATENCY, callback=in_cb)
+                                  blocksize=BLOCK, latency=self.in_latency, callback=in_cb)
             s_out = sd.OutputStream(device=dev_out, samplerate=SR, channels=2, dtype="float32",
                                     blocksize=BLOCK, latency="low", callback=out_cb,
                                     extra_settings=wasapi)
@@ -217,6 +243,62 @@ class LiveSession:
             raise
         self._streams = [s_in, s_out]
         self.dev_in, self.dev_out = dev_in, dev_out
+
+    def _step(self, item, q_in):
+        """One captured block through the engine into the output buffer (worker thread)."""
+        d, t_arrived = item
+        if q_in.qsize() * BLOCK > self.max_behind * SR:
+            # far behind on processing: skip to the newest block. The engine is told the skipped
+            # audio's length (like lost capture audio), so its place in the song stays right
+            skipped = [item]
+            while True:
+                try:
+                    skipped.append(q_in.get_nowait())
+                except queue.Empty:
+                    break
+            d, t_arrived = skipped.pop()
+            n = 0
+            for d_old, t_old in skipped:
+                n += len(d_old)
+                self._feed_gaps(len(d_old), t_old)
+                rec = self.recorder
+                if rec is not None:
+                    rec.put(d_old, np.zeros_like(d_old))
+            self.eng.skip(n)
+            self.catchups += 1
+            self.log(f"fell {n / SR:.2f} s behind processing: skipped it to catch up")
+        try:
+            out = self.eng.process(d)
+        except Exception:                      # noqa: BLE001 - never go silent mid-race
+            self.errors += 1
+            if self.errors <= 3:
+                self.log("ERROR in the audio engine (passing the game audio through):\n"
+                         + traceback.format_exc())
+            out = d
+        self.fifo.write(d if self.bypass else out)
+        if self.fifo.level() > self.max_behind * SR:
+            # far behind on playing (a burst after a stall): jump to the newest output
+            skip = self.fifo.jump()
+            self.catchups += 1
+            self.log(f"output fell {(skip + self.fifo.target) / SR:.2f} s behind: skipped {skip / SR:.2f} s "
+                     f"to catch up")
+        rec = self.recorder
+        if rec is not None:
+            rec.put(d, out)
+        self._feed_gaps(len(d), t_arrived)
+
+    def test_tone(self, seconds=1.2, freq=440.0, level=0.15):
+        """Play a short beep on the output (on top of whatever plays), to check the routing."""
+        t = np.arange(int(seconds * SR)) / SR
+        env = np.minimum(1.0, np.minimum(t, seconds - t) / 0.05)        # 50 ms fade in/out
+        x = (level * env * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+        self._tone = (np.stack([x, x], axis=1), 0)
+
+    def _feed_gaps(self, n, t_arrived):
+        # capture audio Windows threw away (callback ran too late): keep the timeline in step
+        lost, ago = self.gaps.feed(n, t_arrived)
+        if lost and self.fill:
+            self.eng.skip(lost, ago)
 
     def stop(self):
         self.running = False

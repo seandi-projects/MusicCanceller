@@ -4,7 +4,7 @@ usage:
   python scripts/live.py --list                    # show audio devices
   python scripts/live.py                           # WARRKY capture card -> Sonar Gaming
   python scripts/live.py --in "WARRKY" --out "Sonar - Gaming"
-  python scripts/live.py --swap                    # also play swap-out songs (SwapOuts/)
+  python scripts/live.py --swap                    # also play swap-out songs (custom-music/)
   python scripts/live.py --swap --no-align         # swap songs start from the top instead
 
 While running, press a key: b = bypass (A/B), s = swap songs on/off,
@@ -21,6 +21,7 @@ import sounddevice as sd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from musiccancel.audio_io import BLOCK, LiveSession, find_device, list_devices, raise_priority  # noqa: E402
 from musiccancel.engine import Engine, MatcherThread  # noqa: E402
+from musiccancel.folders import CUSTOM_MUSIC, migrate  # noqa: E402
 from musiccancel.refs import SR, load_library  # noqa: E402
 from musiccancel.swap import load_swaps  # noqa: E402
 from musiccancel.tuning import TUNE_DIR  # noqa: E402
@@ -43,7 +44,7 @@ def main():
     ap.add_argument("--in", dest="inp", default="WARRKY")
     ap.add_argument("--out", default="Sonar - Gaming")
     ap.add_argument("--swap", action="store_true", help="start with swap-out songs on")
-    ap.add_argument("--swaps-dir", default="SwapOuts")
+    ap.add_argument("--swaps-dir", default=CUSTOM_MUSIC)
     ap.add_argument("--no-align", action="store_true",
                     help="don't line swap songs up with the original; start them from the top")
     ap.add_argument("--swap-volume", type=float, default=1.5625)  # = 1.25^2, so +/- steps still hit 1.0
@@ -68,6 +69,7 @@ def main():
     print(f"input : {sd.query_devices(dev_in)['name']}")
     print(f"output: {sd.query_devices(dev_out)['name']}")
 
+    migrate()                              # old folder names -> game-music / custom-music / ...
     cues = load_library()
     eng = Engine(cues, block=BLOCK, log=lambda s: print("\n" + s),
                  tune_dir=None if args.no_tune else TUNE_DIR)
@@ -80,6 +82,8 @@ def main():
     eng.swap_volume = args.swap_volume
     if args.swap and not eng.swaps:
         print(f"(--swap: no swap songs found in {args.swaps_dir}/)")
+    from musiccancel.swapconfig import peek
+    eng.set_search(peek("search"))         # song-search settings from the UI (data/config.json)
     mt = MatcherThread(eng)
     eng.dispatch = mt.submit
     mt.start()

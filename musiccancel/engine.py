@@ -17,7 +17,10 @@ import time
 import numpy as np
 from scipy.signal import lfilter
 
+from . import searchcfg
 from .canceller import PRE, TAPS, GainTrackingCanceller
+from .firstpass import FirstPass
+from .shuffle import TARGET_RMS
 from .jingles import DETECT_LEN, SEARCH, UNKNOWN_SEARCH, JingleDelays, JingleEvent, load_jingles
 from .matcher import COARSE_WIN, SEARCH_ARMED, Matcher, Tracker
 from .refs import FREE_ROAM, SR
@@ -26,16 +29,13 @@ from .tuning import TUNE_DIR, Tuner
 
 HOP = 0.25          # s between matcher runs
 ACTIVE = 20.0       # s: a course counts as "playing" this long after its last good match
-OTHERS_PER_HOP = 4  # while a course plays, other cues are searched round-robin, N per hop
-IDLE_PER_HOP = 24   # while nothing plays, at most this many cues per hop (round-robin)
-# Free-roam songs (FlacFiles/FreeRoam, 200+) have their own, slower round-robin so they don't
-# slow down finding track / intro music:
-FREE_CYCLE = 4.0        # s: every free-roam song searched once per this (nothing or free roam playing)
-FREE_PER_HOP_RACE = 2   # ... while a race course plays: only this many per hop
-ROAM_TRACK_CYCLE = 2.0  # s: while free roam plays, every track / intro song once per this
-                        # (driving into a track's intro zone)
+# How many songs get the exact search per hop: Engine.search (searchcfg.py, UI "Search settings").
+# Free-roam songs (game-music/free-roam, 200+) have their own, slower round-robin so they don't
+# slow down finding track / intro music.
 GATE_FADE = 0.03    # s
 SWAP_FADE = 0.10    # s, fade for swap-out songs
+MENU_SONGS = {"Title Theme"}   # menu music counts as free roam for custom music (Custom Free Roam Music)
+FALLBACKS = ("keep", "silence", "shuffle")   # tracks without custom music in Custom Music mode
 HISTORY = max(COARSE_WIN, DETECT_LEN + SEARCH, 4.2) + 0.5   # 4.2 s: countdown beeps + GO
 JINGLE_REFIRE = 5.0     # s: one jingle is detected on several hops; act on it once
 COUNTDOWN_SEARCH = 0.10 # s: course songs start 0.715-0.759 s after "GO"
@@ -101,7 +101,11 @@ class Engine:
         self.t = 0                                   # input samples consumed
         self.epoch = 0                               # +1 whenever skip() fills in lost input
         jingles = load_jingles()
-        self.matcher = Matcher(cues, jingles)
+        self.search = dict(searchcfg.DEFAULTS)       # song-search settings (set_search)
+        first = None
+        if cues and all(getattr(c, "fp", None) is not None for c in cues):
+            first = FirstPass(cues, [c.fp for c in cues], self.search["fp_window"])
+        self.matcher = Matcher(cues, jingles, first)
         self.jingle_len = {j.key: j.length for j in jingles}
         self.jingle_courses = {}                     # kind -> courses with their own jingle
         for j in jingles:
@@ -114,6 +118,7 @@ class Engine:
         self.hop = int(HOP * SR)
         self._next_hop = self.hop
         self._hops = 0                               # matcher runs so far (round-robin position)
+        self._racing = False                         # a race / intro song is playing (_search_set)
         self.record_x = None                         # set to a list to keep the reference (calibration)
         self.dispatch = None                         # live: MatcherThread.submit; offline: run inline
         self.swaps = {}                              # cue name -> swap.Swap
@@ -121,6 +126,16 @@ class Engine:
         self.disabled = set()                        # songs whose music is kept (per-track switch)
         self.swap_volume = 1.5625
         self.swap_gain = {c.name: 0.0 for c in cues}
+        # music with no custom song of its own (Custom Music mode):
+        self.roam_music = self.roam | {c.name for c in cues if c.name in MENU_SONGS}
+        self.track_fallback = "keep"                 # tracks: keep game music / silence / shuffle
+        self.roam_custom = False                     # free roam: shuffle (True) or keep game music
+        self.shuffle_tracks = None                   # shuffle.ShufflePlayer for tracks
+        self.shuffle_roam = None                     # ... and for free roam
+        self._shuffle_gain = {}                      # id(player) -> fade level
+        self._cue_rms = {}                           # cue name -> RMS of its rip (shuffle levelling)
+        self.levels = [0.0, 0.0, 0.0]                # meters: game audio in, music removed, output
+        self.now = None                              # now playing: (cue, custom music name, pos s, len s)
         self.suppressor = Suppressor(block, sr=SR)   # leftover-music suppressor (+1 block latency)
         self.suppress_on = True                      # UI "Extra cleanup"; False = gains 1, still +1 block
         self._full_zi = np.zeros((2, TAPS - 1))      # FIR state of the full music estimate
@@ -142,6 +157,16 @@ class Engine:
                 watch[cur.cue.name] = nxt.cue.name
         return self.hist.copy(), self.t, preds, watch, self.epoch
 
+    def set_search(self, settings):
+        """Apply song-search settings (any thread; takes effect from the next hop)."""
+        s = searchcfg.clean(settings)
+        fp = self.matcher.first
+        if fp is not None and abs(s["fp_window"] - fp.window) > 1e-6:
+            # build the new one first, then swap the reference: the matcher thread never sees
+            # a half-built index
+            self.matcher.first = FirstPass(fp.cues, fp.feats, s["fp_window"])
+        self.search = s
+
     def _rotate(self, names, k):
         """k of names this hop, round-robin (all of them every len(names) / k hops)."""
         k = min(k, len(names))
@@ -158,27 +183,37 @@ class Engine:
     def _search_set(self):
         """Which cues get a full search this hop. Two round-robins: track songs (incl. intros)
         and the slower free-roam one. While nothing plays: tracks ~every 1 s, free roam every
-        FREE_CYCLE. While a song plays: its course's cues every hop, plus a rotating few others
-        (racing: OTHERS_PER_HOP tracks + FREE_PER_HOP_RACE free roam; free roam: all tracks
-        every ROAM_TRACK_CYCLE, other free roam every FREE_CYCLE)."""
+        free_cycle. While a song plays: its course's cues every hop, plus a rotating few others
+        (racing: race_others tracks + race_free free roam; free roam: all tracks
+        every roam_track_cycle, other free roam every free_cycle). Numbers: self.search."""
+        cfg = self.search
         active = {tr.cue.group for tr in self.trackers.values()
                   if tr.locked and self.t - tr.last_good < ACTIVE * SR}
         track = [c.name for c in self.cues if c.group not in active and c.name not in self.roam]
         roam = [c.name for c in self.cues if c.group not in active and c.name in self.roam]
+        self._racing = bool(active - {self.trackers[n].cue.group for n in self.roam})
         if not active:
-            return (self._rotate(track, IDLE_PER_HOP)
-                    | self._rotate(roam, self._per_hop(len(roam), FREE_CYCLE)))
+            return (self._rotate(track, cfg["idle_per_hop"])
+                    | self._rotate(roam, self._per_hop(len(roam), cfg["free_cycle"])))
         own = {c.name for c in self.cues if c.group in active}
         if own - self.roam:                              # a race course (or intro) is playing
-            sel = self._rotate(track, OTHERS_PER_HOP) | self._rotate(roam, FREE_PER_HOP_RACE)
+            sel = self._rotate(track, cfg["race_others"]) | self._rotate(roam, cfg["race_free"])
         else:                                            # only free-roam music is playing
-            sel = (self._rotate(track, self._per_hop(len(track), ROAM_TRACK_CYCLE))
-                   | self._rotate(roam, self._per_hop(len(roam), FREE_CYCLE)))
+            sel = (self._rotate(track, self._per_hop(len(track), cfg["roam_track_cycle"]))
+                   | self._rotate(roam, self._per_hop(len(roam), cfg["free_cycle"])))
         return (own | sel) - self._blocked_finals()
 
-    def run_matcher(self, snap, search):
+    def _first_pass(self):
+        """(candidates, songs that may not be candidates) for this hop's first pass, or None."""
+        cfg = self.search
+        every = cfg["fp_every_racing"] if self._racing else cfg["fp_every"]
+        if not cfg["first_pass"] or self.matcher.first is None or self._hops % every:
+            return None
+        return cfg["fp_candidates"], self._blocked_finals()
+
+    def run_matcher(self, snap, search, first=None):
         mono, t_end, preds, watch, epoch = snap
-        for m in self.matcher.step(mono, t_end, preds, search, watch):
+        for m in self.matcher.step(mono, t_end, preds, search, watch, first):
             self.results.put((epoch, m))
 
     def _apply_results(self):
@@ -455,25 +490,27 @@ class Engine:
             if self.t >= COARSE_WIN * SR:
                 # the round-robins only move on when the hop really runs (live, a busy matcher
                 # skips hops: otherwise the songs planned for it would wait a whole extra cycle)
-                if (self.dispatch or self.run_matcher)(self.snapshot(), self._search_set()) is not False:
+                if (self.dispatch or self.run_matcher)(self.snapshot(), self._search_set(),
+                                                       self._first_pass()) is not False:
                     self._hops += 1
         self._apply_results()
 
         t_start = self.t - n
         disabled = self.disabled      # (the UI replaces the whole set)
+        swaps = self.swaps          # (the UI replaces the whole dict when a swap changes)
         followed = self._followed()
-        if followed in disabled:
+        if followed is not None and self.kept(followed, disabled, swaps):
             followed = None           # kept on purpose: don't suppress it either
         ys = None                     # the followed song's subtracted music this block
         y = np.zeros_like(d)          # music being removed
         add = np.zeros_like(d)        # swap-out songs being mixed in
         xs = []
+        shuffle_at = {}               # id(player) -> (gate level, player, the song it stands in for)
         step = n / (GATE_FADE * SR)
-        swaps = self.swaps          # (the UI replaces the whole dict when a swap changes)
         for name, tr in self.trackers.items():
-            # a song whose track has cancelling switched off is still recognised (so nothing else
-            # gets mistaken for it), just never subtracted or swapped
-            on = tr.locked and tr.gate and name not in disabled
+            # a kept song (track switched off, or no custom music in Custom Music mode) is still
+            # recognised (so nothing else gets mistaken for it), just never subtracted or swapped
+            on = tr.locked and tr.gate and not self.kept(name, disabled, swaps)
             target = 1.0 if on else 0.0
             g0 = self.gain[name]
             g1 = fade_step(g0, target, step)
@@ -501,6 +538,11 @@ class Engine:
             sw = swaps.get(name)
             if sw is not None:
                 add += self._swap_block(sw, name, tr, t_start, n, 1.0 if on else 0.0)
+            elif on or g1 > 0.0:
+                pl = self._shuffle_for(name, disabled, swaps)
+                if pl is not None and g1 > shuffle_at.get(id(pl), (0.0,))[0]:
+                    shuffle_at[id(pl)] = (g1, pl, name)
+        add += self._shuffle_block(shuffle_at, n)
         if self.record_x is not None:
             self.record_x.append(sum(xs) if xs else np.zeros_like(d))
         if self.tuners and self.t >= self._next_tune:
@@ -510,14 +552,97 @@ class Engine:
             self._next_save += int(SAVE_EVERY * SR)
             self.save_tuning()
         if n != self.suppressor.n:
-            return d - y + add
-        full = self._full_music(followed, t_start, n)
-        if ys is None:
-            ys = np.zeros_like(d)
-        self.suppressor.on = self.suppress_on
-        out = self.suppressor.process(d - y, full - ys, ys)
-        prev, self._add_prev = self._add_prev, add      # swaps: same one-block delay as the output
-        return out + (prev if prev is not None else 0.0)
+            out = d - y + add
+        else:
+            full = self._full_music(followed, t_start, n)
+            if ys is None:
+                ys = np.zeros_like(d)
+            self.suppressor.on = self.suppress_on
+            out = self.suppressor.process(d - y, full - ys, ys)
+            prev, self._add_prev = self._add_prev, add      # swaps: same one-block delay as the output
+            out = out + (prev if prev is not None else 0.0)
+        self._update_now(t_start, swaps, shuffle_at)
+        lv = self.levels                              # meters: fast attack, ~0.3 s release
+        for i, v in enumerate((float(np.sqrt(np.mean(d * d))), float(np.sqrt(np.mean(y * y))),
+                               float(np.sqrt(np.mean(out * out))))):
+            lv[i] = v if v > lv[i] else lv[i] * 0.93
+        return out
+
+    def kept(self, name, disabled=None, swaps=None):
+        """Is this song's game music left alone? Its track's "Remove this track's game music" is
+        off; or Custom Music mode and it has no custom music, and then: free roam / menu music
+        unless Custom Free Roam Music is on (it shuffles), tracks if their fallback is "keep"
+        (hearing either your music or the game's beats silence on the tracks you haven't set up)."""
+        if name in (self.disabled if disabled is None else disabled):
+            return True
+        if not self.swap_on or name in (self.swaps if swaps is None else swaps):
+            return False
+        if name in self.roam_music:
+            return not self.roam_custom
+        return self.track_fallback == "keep"
+
+    def _shuffle_for(self, name, disabled, swaps):
+        """The shuffle player standing in for this song's music (Custom Music mode, no custom
+        song of its own, not kept), or None."""
+        if not self.swap_on or name in swaps or name in disabled:
+            return None
+        if name in self.roam_music:
+            return self.shuffle_roam if self.roam_custom else None
+        return self.shuffle_tracks if self.track_fallback == "shuffle" else None
+
+    def _shuffle_block(self, shuffle_at, n):
+        """Shuffled songs for this block: each player plays while a song it stands in for is being
+        removed, at that song's music level (like a custom song), and pauses (fades) otherwise."""
+        out = 0.0
+        step = n / (SWAP_FADE * SR)
+        players = {id(p): p for p in (self.shuffle_tracks, self.shuffle_roam) if p is not None}
+        for key, pl in players.items():
+            g_gate, _, name = shuffle_at.get(key, (0.0, pl, None))
+            g0 = self._shuffle_gain.get(key, 0.0)
+            g1 = fade_step(g0, 1.0 if g_gate > 0.0 else 0.0, step)
+            self._shuffle_gain[key] = g1
+            if g0 == 0.0 and g1 == 0.0:
+                continue                                  # paused: resumes where it left off
+            if name is not None:
+                pl.last_name = name
+            name = getattr(pl, "last_name", None)
+            if name is None:
+                continue
+            level = self._music_level(name) * self.swap_volume / max(1e-9, TARGET_RMS)
+            out = out + pl.read(n) * level[None, :] * np.linspace(g0, g1, n)[:, None]
+        return out
+
+    def _music_level(self, name):
+        """(2,) level of this song's music in the game audio right now (FIR gain x tracked gain x
+        the rip's own RMS), for playing replacement music just as loud."""
+        c = self.cancellers[name]
+        g = np.where(c.den > 1e-12, c.num / np.maximum(c.den, 1e-12), 1.0).clip(0, c.g_max)
+        rms = self._cue_rms.get(name)
+        if rms is None:
+            a = np.asarray(self.trackers[name].cue._padded[::97], dtype=np.float32) / 32768
+            rms = self._cue_rms[name] = float(np.sqrt(np.mean(a * a))) if len(a) else 0.0
+        return c.h.sum(axis=1) * g * rms
+
+    def _update_now(self, t_start, swaps, shuffle_at):
+        """What's playing, for the UI's now-playing card: (cue, custom music, pos s, len s)."""
+        name = self.current
+        tr = self.trackers.get(name)
+        if name is None or tr is None or not (tr.locked and tr.gate):
+            self.now = None
+            return
+        music, pos, length = None, None, None
+        sw = swaps.get(name)
+        if sw is not None and self.swap_on and self.swap_gain.get(name, 0.0) > 0.0:
+            music = os.path.splitext(os.path.basename(getattr(sw, "source", sw.path)))[0]
+            p = sw.track.wrap(sw.position(tr.predict(t_start))) if sw.aligned and sw.follow else None
+            if p is not None:
+                pos, length = p / SR, sw.track.length / SR
+        else:
+            for g, pl, nm in shuffle_at.values():
+                if nm == name and g > 0.0 and pl.current_name:
+                    music = pl.current_name
+                    pos, length = pl.position or (None, None)
+        self.now = (name, music, pos, length)
 
     def _followed(self):
         """The song being cancelled, while it is still followed (good match within FOLLOW_HOLD)."""
@@ -588,6 +713,23 @@ class Engine:
         for tu in self.tuners.values():
             tu.save()
 
+    def reset_tuning(self, name):
+        """Forget what a song learned (Tools -> Learning): back to the global FIR, file deleted.
+        Called from the UI thread; the audio thread only reads the canceller's h."""
+        tu = self.tuners.get(name)
+        if tu is None:
+            return
+        tu.acf[:] = 0.0
+        tu.cross[:] = 0.0
+        tu.count = 0.0
+        tu.dirty = tu.changed = tu.applied = False
+        self.cancellers[name].h = tu.h0.copy()
+        if tu.path and os.path.exists(tu.path):
+            try:
+                os.remove(tu.path)
+            except OSError:
+                pass
+
     def _swap_block(self, sw, name, tr, t_start, n, target):
         """Replacement song for this block, at the level the game's music is playing."""
         if not tr.locked:
@@ -615,17 +757,23 @@ class MatcherThread(threading.Thread):
         self.engine = engine
         self.jobs = queue.Queue(maxsize=1)
         self.busy_ms = 0.0
+        self.avg_ms = 0.0        # smoothed time per matcher run
+        self.hops = 0            # hops offered ...
+        self.skipped = 0         # ... and how many were skipped because the matcher was still busy
 
-    def submit(self, snap, search):
+    def submit(self, snap, search, first=None):
+        self.hops += 1
         try:
-            self.jobs.put_nowait((snap, search))
+            self.jobs.put_nowait((snap, search, first))
             return True
         except queue.Full:
+            self.skipped += 1
             return False  # still busy with the previous one; skip this hop
 
     def run(self):
         while True:
-            snap, search = self.jobs.get()
+            snap, search, first = self.jobs.get()
             t = time.perf_counter()
-            self.engine.run_matcher(snap, search)
+            self.engine.run_matcher(snap, search, first)
             self.busy_ms = (time.perf_counter() - t) * 1000
+            self.avg_ms += 0.05 * (self.busy_ms - self.avg_ms)

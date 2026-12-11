@@ -25,7 +25,7 @@ def find(x, tpl_path, n_s):
 
 def song_start(x, final):
     if final:
-        t, s, _ = find(x, "Jingles/Final Lap Jingle.wav", 1.3)
+        t, s, _ = find(x, "game-jingles/Final Lap Jingle.wav", 1.3)
         return t + JINGLE_DELAY, f"final lap jingle at {t:.3f}s ({s:.2f})"
     # race start: the engine's own countdown detector (the same timing the live app uses)
     import re
@@ -88,7 +88,7 @@ def build(course, recs, final, out_dir):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("course"); ap.add_argument("--course", dest="recs", nargs="+", default=[])
-    ap.add_argument("--final", nargs="+", default=[]); ap.add_argument("--out", default=os.path.join("FlacFiles", "Tracks"))
+    ap.add_argument("--final", nargs="+", default=[]); ap.add_argument("--out", default=os.path.join("game-music", "tracks"))
     a = ap.parse_args()
     pc = build(a.course, a.recs, False, a.out) if a.recs else None
     pf = build(a.course, a.final, True, a.out) if a.final else None

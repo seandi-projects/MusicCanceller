@@ -34,7 +34,7 @@ def normalized_xcorr(ref, win):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("recording")
-    ap.add_argument("--refs", default="FlacFiles")
+    ap.add_argument("--refs", default="game-music")
     ap.add_argument("--win", type=float, default=2.0)
     ap.add_argument("--hop", type=float, default=1.0)
     args = ap.parse_args()

@@ -10,6 +10,8 @@ import soundfile as sf
 import soxr
 from scipy.signal import fftconvolve
 
+from .folders import FREE_ROAM, GAME_MUSIC, TRACKS
+
 SR = 48000
 SR_LOW = 2000     # coarse search rate
 SR_LOOP = 4000    # loop analysis rate
@@ -18,9 +20,8 @@ SR_LOOP = 4000    # loop analysis rate
 # "Jump Up, Super Star! (Super Mario Odyssey)" (free roam) must still load
 IGNORE = ["Super Star"]
 
-# FlacFiles/<this>/: free-roam music. Searched less often than track music (engine.FREE_CYCLE),
+# game-music/<FREE_ROAM>/: free-roam music. Searched less often than track music (searchcfg "free_cycle"),
 # and every free-roam song is its own group (not part of a course, whatever its name).
-FREE_ROAM = "FreeRoam"
 
 # Analysis results are cached per audio file and reused while the file's size and
 # modification time are unchanged. Bump CACHE_VERSION when the analysis changes.
@@ -215,7 +216,7 @@ def refine_period(x, period, at, win=2 * SR, search=64):
 
 
 def cue_name(path):
-    """'FlacFiles/1-18. DK Spaceport (Lap 2).flac' -> 'DK Spaceport (Lap 2)'."""
+    """'game-music/tracks/1-18. DK Spaceport (Lap 2).flac' -> 'DK Spaceport (Lap 2)'."""
     return re.sub(r"^[\d-]+\.\s*", "", os.path.splitext(os.path.basename(path))[0])
 
 
@@ -289,11 +290,38 @@ def is_cached(path, extra=""):
         return False
 
 
-def list_library(folder="FlacFiles", skip=()):
+def song_cached(path):
+    """Whether a library song loads entirely from the cache (analysis + first-pass features)."""
+    from .firstpass import CACHE_SUFFIX
+    try:
+        return is_cached(path) and os.path.exists(cache_stem(path) + CACHE_SUFFIX)
+    except OSError:
+        return False
+
+
+def load_features(cue, path):
+    """The song's first-pass features (firstpass.py), from the cache or computed (~0.3 s) and
+    cached as data/cache/<name>-<hash>.fp<N>.npy."""
+    from .firstpass import CACHE_SUFFIX, song_features
+    fn = cache_stem(path) + CACHE_SUFFIX
+    try:
+        return np.load(fn), True
+    except (OSError, ValueError):
+        pass
+    f = song_features(cue)
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        np.save(fn, f)
+    except OSError as e:
+        print(f"(couldn't write first-pass cache for {cue.name}: {e})")
+    return f, False
+
+
+def list_library(folder=GAME_MUSIC, skip=()):
     """[(category, path, name)] of the songs load_library would load, without loading anything.
-    Songs live in folder/<Category>/ (Tracks, Intros, ...); files directly in folder count as Tracks."""
+    Songs live in folder/<category>/ (tracks, intros, free-roam); files directly in folder count as tracks."""
     skip = {s.lower() for s in skip}
-    paths = [("Tracks", p) for p in glob.glob(os.path.join(folder, "*.flac"))]
+    paths = [(TRACKS, p) for p in glob.glob(os.path.join(folder, "*.flac"))]
     paths += [(os.path.basename(os.path.dirname(p)), p) for p in glob.glob(os.path.join(folder, "*", "*.flac"))]
     out = []
     for category, path in sorted(paths, key=lambda cp: cp[1]):
@@ -304,15 +332,17 @@ def list_library(folder="FlacFiles", skip=()):
     return out
 
 
-def load_library(folder="FlacFiles", log=print, skip=(), progress=None):
-    """Every song from list_library. skip: categories not to load (e.g. ("Intros",) - less memory
+def load_library(folder=GAME_MUSIC, log=print, skip=(), progress=None):
+    """Every song from list_library. skip: categories not to load (e.g. ("intros",) - less memory
     and searching). progress(i, n, name, cached) is called before each song."""
     items = list_library(folder, skip)
     lib, fresh = [], 0
     for i, (category, path, name) in enumerate(items):
         if progress:
-            progress(i, len(items), name, is_cached(path))
+            progress(i, len(items), name, song_cached(path))
         cue, cached = load_cue(path, name, _read_flac)
+        cue.fp, fp_cached = load_features(cue, path)
+        cached = cached and fp_cached
         cue.path, cue.category = path, category
         if category == FREE_ROAM:
             cue.group = name

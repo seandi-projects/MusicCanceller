@@ -2,7 +2,7 @@
 file goes away (renamed, removed, replaced by a new rip), and every pitch/tempo setting tried for a
 final-lap swap leaves a rendered copy behind. This removes:
   - data/cache/<name>-<hash>.*  whose <name> belongs to no existing file: FLACs (every category, also
-    ones switched off), SwapOuts/, files picked in the swap settings, rendered final-lap versions kept
+    ones switched off), custom-music/, files picked in the swap settings, rendered final-lap versions kept
   - data/cache/rendered/<hash>.flac  that no current swap setting uses (and unfinished *.part.flac)
 Everything removed is rebuilt automatically if it's needed again. Only files matching those name
 patterns are touched. Without a readable config.json, rendered files are left alone."""
@@ -12,10 +12,11 @@ import os
 import re
 
 from . import swapconfig as sc
+from .folders import CUSTOM_MUSIC, GAME_MUSIC, OLD_TOP
 from .refs import CACHE_DIR, cache_prefix, group_of, list_library
 from .swap import AUDIO_EXT
 
-ENTRY = re.compile(r"^(?P<prefix>[A-Za-z0-9_]+)-[0-9a-f]{12}\.(json|npy|low\.npy)$")
+ENTRY = re.compile(r"^(?P<prefix>[A-Za-z0-9_]+)-[0-9a-f]{12}\.(json|npy|low\.npy|fp\d+\.npy)$")
 RENDER = re.compile(r"^[0-9a-f]{16}(\.part)?\.flac$")
 
 
@@ -31,9 +32,13 @@ def _config():
         return None
 
 
-def plan(flac_dir="FlacFiles", swaps_dir="SwapOuts"):
+def plan(flac_dir=GAME_MUSIC, swaps_dir=CUSTOM_MUSIC):
     """[(path, bytes)] of the cache files clean() would delete."""
+    if not os.path.isdir(flac_dir) or any(os.path.isdir(old) for old in OLD_TOP):
+        return []            # music folder missing / not renamed yet: everything would look unused
     items = list_library(flac_dir)                     # every category, switched on or not
+    if not items:
+        return []
     cfg = _config()
     out = []
 

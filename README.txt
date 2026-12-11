@@ -17,24 +17,27 @@ Setup (once)
 
 Run
   Double-click "Start Music Canceller.bat".
-  The first time, click "Capture settings" and pick:
-    - Input:  your capture card's audio device
+  The first time, the Setup Guide opens and asks for:
+    - Capture card: your capture card's audio device
     - Output: your headphones / speakers (or a virtual device for streaming)
+  (Change them later with the Devices button.)
   Your own music must NOT go into the capture card input.
   The capture card's own "listen"/preview audio should be muted, otherwise you
   hear the game's music twice.
 
 Notes
-  - FlacFiles/Tracks holds the reference songs; data/cache holds their analysis,
+  - game-music/tracks holds the reference songs; data/cache holds their analysis,
     so start-up takes a few seconds. If you add or change FLACs they get analyzed
     once (about 1 s each), then cached.
   - You need to install .flac files, (.flac don't lose any quality, mp3 files are lossy and don't
     cancel the music consitently)
   - Join the discord for help on getting the music files set up.
-  - FlacFiles/FreeRoam holds free-roam music (searched less often than race music, so
+  - game-music/free-roam holds free-roam music (searched less often than race music, so
     it's removed ~2-5 s after it starts). If you don't use free roam, untick
-    "Free roam music" on the dashboard: start-up is quicker and it uses less memory.
-  - Swap songs: put your own replacement songs in SwapOuts/ and set them up in
-    "Swap songs > Configure...".
+    "Free roam music" in Config > Misc: start-up is quicker and it uses less memory.
+  - Custom music: put your own replacement songs in custom-music/, set the Mode to
+    "Custom Music" and pick them in the Custom Music window (click a track on the map).
     The sped-up final-lap versions are made once at start-up (a few seconds each)
     and then cached; Setup.bat installs the ffmpeg they need.
+  - Folders from older versions (FlacFiles, SwapOuts, Jingles) are renamed to
+    game-music, custom-music and game-jingles automatically on the first start.

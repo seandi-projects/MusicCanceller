@@ -10,6 +10,8 @@ samples (Cue.read / Cue.wrap_diff handle the loop).
 """
 from dataclasses import dataclass
 
+import time
+
 import numpy as np
 import soxr
 from scipy import fft
@@ -21,6 +23,11 @@ DRIFT = 20.5e-6          # prior: reference advances (1 + DRIFT) samples per inp
 COARSE_WIN = 1.0         # s of input used for a full search
 COARSE_OK = 0.30         # coarse score (pre-emphasized) needed to (re)lock ...
 COARSE_MARGIN = 1.5      # ... and it must beat the best cue of any other course by this factor
+FP_MARGIN = 1.0          # on hops with a first pass, a new lock must ALSO be ahead of every other
+                         # course in the first pass (which sees every song; the exact search only a
+                         # few, so its 1.5x rival may be missing). 8 race recordings, 1233 moments:
+                         # locks on songs NOT playing - random 40 songs (like "in turns") 4.1 %,
+                         # first-pass top 5 0.9 %, top 5 + this rule 0 of 763 (all 314 songs: 0.4 %)
 PRE_EMPH = 0.9           # coarse search compares pre-emphasized audio: bass-heavy rumble
                          # otherwise matches every bassy song
 FINE_WIN = 1.0           # s of input used to verify a lock
@@ -300,9 +307,12 @@ class Tracker:
 class Matcher:
     """Produces measurements from a snapshot of recent input. No shared state is mutated."""
 
-    def __init__(self, cues, jingles=()):
+    def __init__(self, cues, jingles=(), first=None):
         self.cues = cues
         self.jingles = list(jingles)
+        self.first = first                     # firstpass.FirstPass (None = in turns only)
+        self.first_ms = 0.0                    # time of the last first pass
+        self.candidates = []                   # its picks
         self.index = {c.name: CoarseIndex(c) for c in cues}
         self.n_fine = int(FINE_WIN * SR)
         self.n_coarse = int(COARSE_WIN * SR)
@@ -320,7 +330,7 @@ class Matcher:
             return centered(cue.name, t_end - n, n, p, s, rate)
         return None
 
-    def step(self, mono, t_end, predictions, search, watch=None):
+    def step(self, mono, t_end, predictions, search, watch=None, first=None):
         """mono: last >= COARSE_WIN s of input (SR), ending at sample t_end.
 
         predictions: {cue name: (locked, gate_open, armed, arm_search s, arm_group, rate,
@@ -330,8 +340,23 @@ class Matcher:
         fixed time after the lap jingle).
         search: names of cues to run the (more expensive) coarse search for,
         unless they are already locked with the gate open.
+        first: (k, excluded names) - also run the coarse search on the first pass's k best songs
+        (excluding those, and songs already being followed or armed).
         """
         out = []
+        fp = self.first
+        fp_scores = None
+        if first is not None and fp is not None:
+            k, excluded = first
+            t0 = time.perf_counter()
+            scores = fp.query(mono, SR)
+            fp_scores = scores
+            if scores is not None:
+                allowed = {n for n, p in predictions.items()
+                           if not p[2] and not (p[0] and p[1]) and n not in excluded}
+                self.candidates = fp.top(scores, k, allowed)
+                search = set(search) | set(self.candidates)
+            self.first_ms = (time.perf_counter() - t0) * 1000
         t_fine = t_end - self.n_fine
         rec_fine = mono[-self.n_fine:].astype(np.float64)
         for j in self.jingles:
@@ -399,8 +424,11 @@ class Matcher:
                 ms[0].score = 0.0
             for m in ms[1:]:
                 m.score = 0.0
+        fp_ok = fp.leaders(fp_scores, FP_MARGIN) if fp_scores is not None else None
         for s, p, cue in coarse:
             rival = max((s2 for s2, _, c2 in coarse if c2.group != cue.group), default=0.0)
+            if fp_ok is not None and cue.group not in fp_ok:
+                continue                     # another course leads the first pass: ambiguous moment
             if s >= COARSE_OK and s >= COARSE_MARGIN * rival:
                 # coarse p is where the window starts; refine on the last FINE_WIN s
                 guess = p + (self.n_coarse - self.n_fine)

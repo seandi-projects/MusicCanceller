@@ -19,8 +19,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from musiccancel.canceller import PRE, GainTrackingCanceller, calibrate  # noqa: E402
 
 REFS = {
-    "course": "FlacFiles/1-04. Mario Bros. Circuit.flac",
-    "final": "FlacFiles/1-05. Mario Bros. Circuit (Final Lap).flac",
+    "course": "game-music/tracks/1-04. Mario Bros. Circuit.flac",
+    "final": "game-music/tracks/1-05. Mario Bros. Circuit (Final Lap).flac",
 }
 DRIFT = 20.5e-6  # reference advances (1 + DRIFT) s per recording second
 
